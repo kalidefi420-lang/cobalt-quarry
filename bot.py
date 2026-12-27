@@ -251,12 +251,15 @@ class Venue:
                                 key=self.key)
             except VenueError as exc:
                 reason = _find_key(exc.body, ("code", "reason", "error_code"))
-                max_qty = _find_key(exc.body, ("max_qty",))
+                max_qty = _find_key(exc.body, (
+                    "max_qty", "allowed_qty", "cap_qty", "max_quantity",
+                    "limit_qty", "qty_cap", "max_order_qty"))
                 nearest = _find_key(exc.body, ("nearest_prices",))
                 print(f"order_rejected {symbol} {side} qty={qty_str} "
                       f"price={price_str} effect={effect} "
                       f"status={exc.status} reason={reason} "
-                      f"max_qty={max_qty} nearest_prices={nearest}",
+                      f"max_qty={max_qty} nearest_prices={nearest} "
+                      f"body={json.dumps(exc.body)[:600]}",
                       flush=True)
                 capped = (exc.status == 422 and max_qty is not None
                           and Decimal(str(max_qty)) < Decimal(qty_str))
