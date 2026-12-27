@@ -55,17 +55,27 @@ FLATTEN_BY = "2027-01-02T22:48:00+00:00"  # T-60m before close
 
 
 def http_json(url: str, payload: dict | None = None, key: str = "") -> dict:
-    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT,
+               "Accept-Encoding": "identity", "Connection": "close"}
     data = None
     if payload is not None:
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    req = urllib.request.Request(url, data=data, headers=headers,
-                                 method="POST" if data else "GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+    last_exc = None
+    for attempt in range(4):
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method="POST" if data else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:  # venue drops large responses; retry
+            last_exc = exc
+            time.sleep(2 * (attempt + 1))
+    raise last_exc
 
 
 class Venue:
@@ -125,6 +135,7 @@ def hourly_closes(coin: str, hours: int = 72) -> list:
         "https://api.hyperliquid.xyz/info",
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json",
+                 "Accept-Encoding": "identity",
                  "User-Agent": USER_AGENT}, method="POST")
     with urllib.request.urlopen(req, timeout=30) as resp:
         candles = json.loads(resp.read().decode())
