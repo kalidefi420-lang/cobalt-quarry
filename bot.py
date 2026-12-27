@@ -24,13 +24,16 @@ pace guard that trusts the response re-fires every tick.
 
 from __future__ import annotations
 
+import gzip
 import json
+import math
 import os
 import statistics
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
 BASE = os.environ.get("PREDICTED_API_URL", "https://predicted.gg").rstrip("/")
@@ -54,9 +57,26 @@ TICK_SECONDS = 300
 FLATTEN_BY = "2027-01-02T22:48:00+00:00"  # T-60m before close
 
 
+class VenueError(Exception):
+    """HTTP refusal with the venue body kept (422 reason/max_qty)."""
+
+    def __init__(self, status: int, body) -> None:
+        super().__init__(f"HTTP {status}: {str(body)[:300]}")
+        self.status = status
+        self.body = body if isinstance(body, dict) else {"raw": body}
+
+
+def _decode(raw: bytes, encoding: str = "") -> dict:
+    if encoding == "gzip" or raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode())
+
+
 def http_json(url: str, payload: dict | None = None, key: str = "") -> dict:
+    # gzip: identity encoding got truncated/dropped reads on the big
+    # instruments payload (IncompleteRead); compressed reads are whole.
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT,
-               "Accept-Encoding": "identity", "Connection": "close"}
+               "Accept-Encoding": "gzip", "Connection": "close"}
     data = None
     if payload is not None:
         data = json.dumps(payload).encode()
@@ -69,15 +89,22 @@ def http_json(url: str, payload: dict | None = None, key: str = "") -> dict:
                                      method="POST" if data else "GET")
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode())
-        except urllib.error.HTTPError:
-            raise
+                return _decode(resp.read(),
+                               resp.headers.get("Content-Encoding", ""))
+        except urllib.error.HTTPError as exc:
+            try:
+                body = _decode(exc.read(),
+                               exc.headers.get("Content-Encoding", ""))
+            except Exception:
+                body = {}
+            raise VenueError(exc.code, body) from None
         except Exception as exc:  # venue drops some urllib reads; retry
             last_exc = exc
             time.sleep(2 * (attempt + 1))
     # Curl fallback: the venue answers curl where urllib gets dropped.
     import subprocess
-    cmd = ["curl", "-sS", "--max-time", "30",
+    cmd = ["curl", "-sS", "--compressed", "--max-time", "30",
+           "-w", "\n%{http_code}",
            "-H", f"User-Agent: {USER_AGENT}"]
     if key:
         cmd += ["-H", f"Authorization: Bearer {key}"]
@@ -88,7 +115,65 @@ def http_json(url: str, payload: dict | None = None, key: str = "") -> dict:
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
     if out.returncode != 0:
         raise RuntimeError(f"curl fallback failed: {out.stderr[:200]}")
-    return json.loads(out.stdout)
+    text, _, code = out.stdout.rpartition("\n")
+    try:
+        body = json.loads(text)
+    except Exception:
+        body = {"raw": text[:300]}
+    if code.isdigit() and int(code) >= 400:
+        raise VenueError(int(code), body)
+    return body
+
+
+def _find_key(obj, names):
+    if isinstance(obj, dict):
+        for name in names:
+            if obj.get(name) is not None:
+                return obj[name]
+        for value in obj.values():
+            found = _find_key(value, names)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _find_key(value, names)
+            if found is not None:
+                return found
+    return None
+
+
+def floor_to_increment(value, increment) -> Decimal:
+    inc = Decimal(str(increment))
+    return (Decimal(str(value)) / inc).to_integral_value(
+        rounding=ROUND_FLOOR) * inc
+
+
+def _sig_figs(d: Decimal) -> int:
+    return len(d.normalize().as_tuple().digits)
+
+
+def round_price(price, increment, side: str) -> Decimal:
+    """Limit price: multiple of price_increment AND <=5 significant
+    figures, direction-aware (buy ceil / sell floor so it still
+    crosses). Iterates because rounding to 5sf can break the
+    increment multiple and vice versa."""
+    inc = Decimal(str(increment))
+    p = Decimal(str(price))
+    rounding = ROUND_CEILING if side == "buy" else ROUND_FLOOR
+    for _ in range(30):
+        p = (p / inc).to_integral_value(rounding=rounding) * inc
+        if _sig_figs(p) <= 5:
+            return p.normalize()
+        quantum = Decimal(1).scaleb(p.adjusted() - 4)  # 5sf step
+        p = (p / quantum).to_integral_value(rounding=rounding) * quantum
+    return p.normalize()
+
+
+def format_order_params(qty, price, side: str, inst: dict):
+    """(qty_str, price_str) obeying qty/price increments + 5sf rule."""
+    q = floor_to_increment(qty, inst["qty_increment"])
+    p = round_price(price, inst["price_increment"], side)
+    return format(q.normalize(), "f"), format(p, "f")
 
 
 class Venue:
@@ -105,37 +190,91 @@ class Venue:
         return out.get("positions", out if isinstance(out, list) else [])
 
     def perp_symbols(self) -> dict:
-        """Map major -> venue symbol, perp instruments only."""
+        """Map major -> venue symbol, perp instruments only. Also
+        caches per-symbol qty/price increments for order formatting."""
         out = http_json(
             f"{BASE}/v1/instruments?asset_class=crypto&instrument_type=perp",
             key=self.key)
         items = out.get("items") or out.get("instruments") or (
             out if isinstance(out, list) else [])
         found = {}
+        self.instruments = {}
         for inst in items:
             symbol = str(inst.get("symbol", ""))
             for major in MAJORS:
                 if symbol.upper().startswith(major) and major not in found:
                     found[major] = symbol
+                    self.instruments[symbol] = {
+                        "qty_increment": inst.get("qty_increment"),
+                        "price_increment": inst.get("price_increment"),
+                        "min_qty": inst.get("min_qty"),
+                    }
         return found
 
     def place(self, seq: int, symbol: str, side: str, qty: float,
               limit_price: float, effect: str) -> dict:
-        order = {
-            "client_order_id": f"mf1.{self.commit8}.{seq}",
-            "symbol": symbol,
-            "asset_class": "crypto",
-            "side": side,
-            "qty": f"{qty:.8f}".rstrip("0").rstrip("."),
-            "type": "limit",
-            "limit_price": f"{limit_price:.6g}",
-            "time_in_force": "gtc",
-            "position_effect": effect,
-        }
-        if not self.live:
-            print(f"dry-run order {order}", flush=True)
-            return {"order": order, "dry_run": True}
-        return http_json(f"{BASE}/v1/orders", payload=order, key=self.key)
+        """Place one tagged order, formatted to venue increments.
+        On a volume_cap 422, retry at details.max_qty (bounded).
+        Returns accepted/qty/price; refusals are logged with the
+        venue reason, never raised into the tick."""
+        if not getattr(self, "instruments", None):
+            self.perp_symbols()
+        inst = self.instruments[symbol]
+        want_qty = float(qty)
+        for attempt in range(4):
+            qty_str, price_str = format_order_params(
+                want_qty, limit_price, side, inst)
+            if Decimal(qty_str) <= 0 or (
+                    inst.get("min_qty")
+                    and Decimal(qty_str) < Decimal(str(inst["min_qty"]))):
+                print(f"order_skipped {symbol} {side} qty={qty_str} "
+                      f"below min_qty={inst.get('min_qty')}", flush=True)
+                return {"accepted": False, "qty": 0.0,
+                        "price": float(price_str), "reason": "below_min"}
+            order = {
+                "client_order_id": f"mf1.{self.commit8}.{seq}",
+                "symbol": symbol,
+                "asset_class": "crypto",
+                "side": side,
+                "qty": qty_str,
+                "type": "limit",
+                "limit_price": price_str,
+                "time_in_force": "gtc",
+                "position_effect": effect,
+            }
+            if not self.live:
+                print(f"dry-run order {order}", flush=True)
+                return {"accepted": True, "qty": float(qty_str),
+                        "price": float(price_str), "dry_run": True}
+            try:
+                raw = http_json(f"{BASE}/v1/orders", payload=order,
+                                key=self.key)
+            except VenueError as exc:
+                reason = _find_key(exc.body, ("code", "reason", "error_code"))
+                max_qty = _find_key(exc.body, ("max_qty",))
+                nearest = _find_key(exc.body, ("nearest_prices",))
+                print(f"order_rejected {symbol} {side} qty={qty_str} "
+                      f"price={price_str} effect={effect} "
+                      f"status={exc.status} reason={reason} "
+                      f"max_qty={max_qty} nearest_prices={nearest}",
+                      flush=True)
+                capped = (exc.status == 422 and max_qty is not None
+                          and Decimal(str(max_qty)) < Decimal(qty_str))
+                if capped and attempt < 3:
+                    new_qty = float(floor_to_increment(
+                        max_qty, inst["qty_increment"]))
+                    if new_qty > 0 and new_qty < want_qty:
+                        want_qty = new_qty
+                        continue
+                return {"accepted": False, "qty": 0.0,
+                        "price": float(price_str), "reason": str(reason)}
+            print(f"order_accepted {symbol} {side} qty={qty_str} "
+                  f"price={price_str} effect={effect} "
+                  f"tag=mf1.{self.commit8}.{seq}", flush=True)
+            return {"accepted": True, "qty": float(qty_str),
+                    "price": float(price_str), "raw": raw}
+        return {"accepted": False, "qty": 0.0, "price": float(limit_price),
+                "reason": "volume_cap_retries_exhausted"}
 
 
 def hourly_closes(coin: str, hours: int = 72) -> list:
@@ -146,10 +285,11 @@ def hourly_closes(coin: str, hours: int = 72) -> list:
            f"/candles?granularity=3600")
     req = urllib.request.Request(
         url, headers={"Accept": "application/json",
-                      "Accept-Encoding": "identity",
+                      "Accept-Encoding": "gzip",
                       "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        candles = json.loads(resp.read().decode())
+        candles = _decode(resp.read(),
+                          resp.headers.get("Content-Encoding", ""))
     closes = [float(c[4]) for c in candles]
     closes.reverse()
     return closes[-hours:]
@@ -208,9 +348,14 @@ class Bot:
             price = prices.get(major, pos["entry"])
             side = "sell" if pos["side"] > 0 else "buy"
             cross = price * (0.9985 if side == "sell" else 1.0015)
-            qty = pos["notional"] / price
-            self.venue.place(self.next_seq(), self.symbols[major], side,
-                             qty, cross, "close")
+            qty = pos.get("qty") or pos["notional"] / price
+            result = self.venue.place(self.next_seq(),
+                                      self.symbols[major], side,
+                                      qty, cross, "close")
+            if not result["accepted"]:
+                print(f"flatten refused {major} {reason}; keeping "
+                      f"position for next tick", flush=True)
+                continue
             print(f"flatten {major} {reason}", flush=True)
             del self.state["positions"][major]
         self._save()
@@ -253,11 +398,14 @@ class Bot:
                 qty = ADD_CLIP * equity / price
                 side = "buy" if pos["side"] > 0 else "sell"
                 cross = price * (1.0015 if side == "buy" else 0.9985)
-                self.venue.place(self.next_seq(), self.symbols[major],
-                                 side, qty, cross, "open")
-                pos["notional"] += ADD_CLIP * equity
-                pos["added"] = True
-                print(f"add {major} ret={ret:.4f}", flush=True)
+                result = self.venue.place(self.next_seq(),
+                                          self.symbols[major],
+                                          side, qty, cross, "open")
+                if result["accepted"]:
+                    pos["notional"] += result["qty"] * price
+                    pos["qty"] = pos.get("qty", 0.0) + result["qty"]
+                    pos["added"] = True
+                    print(f"add {major} ret={ret:.4f}", flush=True)
 
         # UTC day rails: bank green, cut red, lock till next split.
         day_pnl = (equity + unrealised) / max(
@@ -288,13 +436,20 @@ class Bot:
                 qty = CLIP * equity / price
                 order_side = "buy" if side > 0 else "sell"
                 cross = price * (1.0015 if side > 0 else 0.9985)
-                self.venue.place(self.next_seq(), self.symbols[major],
-                                 order_side, qty, cross, "open")
+                result = self.venue.place(self.next_seq(),
+                                          self.symbols[major],
+                                          order_side, qty, cross, "open")
+                if not result["accepted"]:
+                    continue
+                notional = result["qty"] * price
                 self.state["positions"][major] = {
-                    "side": side, "notional": CLIP * equity,
+                    "side": side, "notional": notional,
+                    "qty": result["qty"],
                     "entry": price, "peak": 0.0, "added": False}
-                gross += CLIP * equity
-                print(f"enter {major} side={side} px={price}", flush=True)
+                gross += notional
+                print(f"enter {major} side={side} px={price} "
+                      f"qty={result['qty']} notional={notional:.0f}",
+                      flush=True)
         self._save()
         print(f"{now.isoformat()} eq={equity:.2f} day_pnl={day_pnl:.4f} "
               f"locked={self.state['locked']} "
