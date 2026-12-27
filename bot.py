@@ -64,7 +64,7 @@ def http_json(url: str, payload: dict | None = None, key: str = "") -> dict:
     if key:
         headers["Authorization"] = f"Bearer {key}"
     last_exc = None
-    for attempt in range(4):
+    for attempt in range(3):
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method="POST" if data else "GET")
         try:
@@ -72,10 +72,23 @@ def http_json(url: str, payload: dict | None = None, key: str = "") -> dict:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError:
             raise
-        except Exception as exc:  # venue drops large responses; retry
+        except Exception as exc:  # venue drops some urllib reads; retry
             last_exc = exc
             time.sleep(2 * (attempt + 1))
-    raise last_exc
+    # Curl fallback: the venue answers curl where urllib gets dropped.
+    import subprocess
+    cmd = ["curl", "-sS", "--max-time", "30",
+           "-H", f"User-Agent: {USER_AGENT}"]
+    if key:
+        cmd += ["-H", f"Authorization: Bearer {key}"]
+    if data is not None:
+        cmd += ["-X", "POST", "-H", "Content-Type: application/json",
+                "-d", data.decode()]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    if out.returncode != 0:
+        raise RuntimeError(f"curl fallback failed: {out.stderr[:200]}")
+    return json.loads(out.stdout)
 
 
 class Venue:
@@ -96,7 +109,8 @@ class Venue:
         out = http_json(
             f"{BASE}/v1/instruments?asset_class=crypto&instrument_type=perp",
             key=self.key)
-        items = out.get("instruments", out if isinstance(out, list) else [])
+        items = out.get("items") or out.get("instruments") or (
+            out if isinstance(out, list) else [])
         found = {}
         for inst in items:
             symbol = str(inst.get("symbol", ""))
@@ -125,21 +139,20 @@ class Venue:
 
 
 def hourly_closes(coin: str, hours: int = 72) -> list:
-    """Own quotes: Hyperliquid public candles (the perp venue)."""
-    end = int(time.time() * 1000)
-    start = end - hours * 3600 * 1000
-    body = {"type": "candleSnapshot",
-            "req": {"coin": coin, "interval": "1h",
-                    "startTime": start, "endTime": end}}
+    """Own quotes: Coinbase public hourly candles (spot proxy for the
+    perp; the venue sends no market data). Rows are
+    [time, low, high, open, close, volume], newest first."""
+    url = (f"https://api.exchange.coinbase.com/products/{coin}-USD"
+           f"/candles?granularity=3600")
     req = urllib.request.Request(
-        "https://api.hyperliquid.xyz/info",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json",
-                 "Accept-Encoding": "identity",
-                 "User-Agent": USER_AGENT}, method="POST")
+        url, headers={"Accept": "application/json",
+                      "Accept-Encoding": "identity",
+                      "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=30) as resp:
         candles = json.loads(resp.read().decode())
-    return [float(c["c"]) for c in candles]
+    closes = [float(c[4]) for c in candles]
+    closes.reverse()
+    return closes[-hours:]
 
 
 def trend_rank(closes: list) -> tuple:
@@ -194,7 +207,7 @@ class Bot:
         for major, pos in list(self.state["positions"].items()):
             price = prices.get(major, pos["entry"])
             side = "sell" if pos["side"] > 0 else "buy"
-            cross = price * (0.9995 if side == "sell" else 1.0005)
+            cross = price * (0.9985 if side == "sell" else 1.0015)
             qty = pos["notional"] / price
             self.venue.place(self.next_seq(), self.symbols[major], side,
                              qty, cross, "close")
@@ -239,7 +252,7 @@ class Bot:
             elif not pos.get("added") and ret >= ADD_AT:
                 qty = ADD_CLIP * equity / price
                 side = "buy" if pos["side"] > 0 else "sell"
-                cross = price * (1.0005 if side == "buy" else 0.9995)
+                cross = price * (1.0015 if side == "buy" else 0.9985)
                 self.venue.place(self.next_seq(), self.symbols[major],
                                  side, qty, cross, "open")
                 pos["notional"] += ADD_CLIP * equity
@@ -274,7 +287,7 @@ class Bot:
                 price = prices[major]
                 qty = CLIP * equity / price
                 order_side = "buy" if side > 0 else "sell"
-                cross = price * (1.0005 if side > 0 else 0.9995)
+                cross = price * (1.0015 if side > 0 else 0.9985)
                 self.venue.place(self.next_seq(), self.symbols[major],
                                  order_side, qty, cross, "open")
                 self.state["positions"][major] = {
