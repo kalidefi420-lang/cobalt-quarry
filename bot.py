@@ -42,8 +42,9 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
 MAJORS = ("BTC", "ETH", "SOL")
-CLIP = 0.25            # first clip, fraction of equity (venue cap)
-ADD_CLIP = 0.25        # confirmation clip after +0.4% favorable
+CLIP = 0.24            # first clip; venue caps one order at 25% of
+                       # equity, and the 0.15% cross must fit inside
+ADD_CLIP = 0.24        # confirmation clip after +0.4% favorable
 ADD_AT = 0.004
 GROSS_CAP = 1.20       # max total notional / equity
 MAX_POSITIONS = 2
@@ -269,6 +270,12 @@ class Venue:
                     if new_qty > 0 and new_qty < want_qty:
                         want_qty = new_qty
                         continue
+                detail_reason = _find_key(exc.body, ("reason",))
+                if (exc.status == 422 and detail_reason == "size_cap"
+                        and attempt < 3):
+                    # One order <=25% of equity; shrink under the cap.
+                    want_qty *= 0.96
+                    continue
                 return {"accepted": False, "qty": 0.0,
                         "price": float(price_str), "reason": str(reason)}
             print(f"order_accepted {symbol} {side} qty={qty_str} "

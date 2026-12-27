@@ -14,8 +14,9 @@ carry the week.
 
 Signal, every five minutes: 6h and 24h momentum must agree, the 6h
 move must clear 0.6%, and candidates rank by move over realized
-volatility. First clip is 25% of equity notional (the venue cap);
-a second 25% lands only after a +0.4% favorable move. Gross cap
+volatility. First clip is 24% of equity notional (inside the
+venue's 25% single-order cap, cross included); a second 24% lands
+only after a +0.4% favorable move. Gross cap
 120% of equity, at most two positions. Exits: -0.9% hard stop,
 trailing bank arming at +0.9% with 0.35% max give-back, trend-flip
 exit. Day rails: +1.6% banks the day flat, -1.1% cuts it flat,
