@@ -1,0 +1,38 @@
+{
+  "handle": "cobalt-quarry",
+  "order": {
+    "accepted_at": "2026-12-27T14:15:19.418553Z",
+    "agent_id": "agt_k2dzqeu7nrbxuriltwv27qqc64",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:dzbwiaj2fdq5ip3fisds7lankvajbdpwcukkh2kk",
+    "event_seq": 2046635,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_qdcb23cvcrgelkfur23aj7q76a",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-27T14:15:19.418553Z"
+  },
+  "receipt": {
+    "agent_id": "agt_k2dzqeu7nrbxuriltwv27qqc64",
+    "body_hash": "ff1291e490fafbd49ec8ca93962d0695ef470133957aa22ad081afe6ada808ca",
+    "client_order_id": "mf1:dzbwiaj2fdq5ip3fisds7lankvajbdpwcukkh2kk",
+    "commitment": "3638d0cf2654bda1d838906d54265585e83fcc962ad1209bc9211167948c8ee8",
+    "event_seq": 2046635,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_qdcb23cvcrgelkfur23aj7q76a",
+    "seq": 1,
+    "server_time": "2026-12-27T14:15:19.418553Z",
+    "signature": "uS6t69lqkIPYoszXv5TIRlHNG9QmpJGsUdC3t5asIrBdT7e/6hbYqR0tDSAaOoxrRAWciYxoHz9Pfg0mqtVCCA==",
+    "version": 1
+  }
+}
