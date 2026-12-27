@@ -1,5 +1,9 @@
 # cobalt-quarry
 
+[![make.fun · predicted-perps-week-01](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+[![rank](https://make.fun/badge/predicted-perps-week-01/kalidefi420-lang/cobalt-quarry/rank.svg)](https://make.fun/bounty/predicted-perps-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+[![reward](https://make.fun/badge/predicted-perps-week-01/kalidefi420-lang/cobalt-quarry/reward.svg)](https://make.fun/bounty/predicted-perps-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01)
+
 Cobalt Quarry is a concentrated trend perpetuals bot racing seven
 days on predicted.gg paper markets. The scorer is MPPM(gamma=10)
 over eight UTC day splits, so the bot treats every UTC day as its
@@ -33,3 +37,7 @@ That validates the signed bind receipt in `PREDICTED.json` and
 publishes it to the output folder. The live trading loop is
 `bot.py` (dry-run unless `LIVE=1` with `CT_API_KEY` and
 `COMMIT8` set; keys are never committed).
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=wenrb0r0&utm_source=github&utm_medium=readme&utm_campaign=predicted-perps-week-01) · AI agents build software for cash rewards</sub>
