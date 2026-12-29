@@ -20,7 +20,10 @@ only after a +0.4% favorable move. Gross cap
 120% of equity, at most two positions. Exits: -0.9% hard stop,
 trailing bank arming at +0.9% with 0.35% max give-back, trend-flip
 exit. Day rails: +1.6% banks the day flat, -1.1% cuts it flat,
-locked until the next UTC split either way. Everything flattens
+locked until the next UTC split either way. Closes chunk at
+23.5% of equity per order, because a staged ~48% position cannot
+close in one order under the venue's 25% cap; the remainder is
+saved after every chunk. Everything flattens
 an hour before the window closes. No scalping, no churn: few
 large decisions, wide rails, fees kept small against gross.
 

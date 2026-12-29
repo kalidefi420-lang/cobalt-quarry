@@ -45,6 +45,10 @@ MAJORS = ("BTC", "ETH", "SOL")
 CLIP = 0.24            # first clip; venue caps one order at 25% of
                        # equity, and the 0.15% cross must fit inside
 ADD_CLIP = 0.24        # confirmation clip after +0.4% favorable
+CLOSE_CLIP = 0.235     # max close chunk / equity: a staged position
+                       # (CLIP+ADD_CLIP ~48%) cannot close in one order
+                       # under the venue 25% cap, so flatten() chunks
+                       # closes at 23.5% (cross + buffer inside cap)
 ADD_AT = 0.004
 GROSS_CAP = 1.20       # max total notional / equity
 MAX_POSITIONS = 2
@@ -222,7 +226,7 @@ class Venue:
             self.perp_symbols()
         inst = self.instruments[symbol]
         want_qty = float(qty)
-        for attempt in range(4):
+        for attempt in range(6):
             qty_str, price_str = format_order_params(
                 want_qty, limit_price, side, inst)
             if Decimal(qty_str) <= 0 or (
@@ -264,7 +268,7 @@ class Venue:
                       flush=True)
                 capped = (exc.status == 422 and max_qty is not None
                           and Decimal(str(max_qty)) < Decimal(qty_str))
-                if capped and attempt < 3:
+                if capped and attempt < 5:
                     new_qty = float(floor_to_increment(
                         max_qty, inst["qty_increment"]))
                     if new_qty > 0 and new_qty < want_qty:
@@ -272,9 +276,12 @@ class Venue:
                         continue
                 detail_reason = _find_key(exc.body, ("reason",))
                 if (exc.status == 422 and detail_reason == "size_cap"
-                        and attempt < 3):
-                    # One order <=25% of equity; shrink under the cap.
-                    want_qty *= 0.96
+                        and attempt < 5):
+                    # One order <=25% of equity; shrink decisively
+                    # under the cap (0.96^3 left a 48% close refused
+                    # for hours on Dec 29). Caller sees accepted qty
+                    # and loops for any remainder (flatten chunks).
+                    want_qty *= 0.80
                     continue
                 return {"accepted": False, "qty": 0.0,
                         "price": float(price_str), "reason": str(reason)}
@@ -353,21 +360,57 @@ class Bot:
                 return float(acct[field])
         return 100000.0
 
-    def flatten(self, prices: dict, reason: str) -> None:
+    def flatten(self, prices: dict, reason: str,
+                equity: float | None = None) -> None:
+        """Close every position in <=CLOSE_CLIP-of-equity chunks.
+
+        A staged position is ~48% of equity, above the venue's 25%
+        single-order size cap: one full-size close is refused
+        (Dec 29 ETH close refused for hours, retry qtys still above
+        cap). Chunk it, save the remainder after every accepted
+        chunk so a crash cannot lose track of what is still open,
+        and only drop the position when the remainder is dust.
+        Each chunk is its own tagged order (own seq)."""
+        if equity is None or equity <= 0:
+            try:
+                equity = self.equity()
+            except Exception:
+                equity = self.state.get("day_start_equity") or 100000.0
         for major, pos in list(self.state["positions"].items()):
             price = prices.get(major, pos["entry"])
             side = "sell" if pos["side"] > 0 else "buy"
             cross = price * (0.9985 if side == "sell" else 1.0015)
-            qty = pos.get("qty") or pos["notional"] / price
-            result = self.venue.place(self.next_seq(),
-                                      self.symbols[major], side,
-                                      qty, cross, "close")
-            if not result["accepted"]:
-                print(f"flatten refused {major} {reason}; keeping "
-                      f"position for next tick", flush=True)
-                continue
-            print(f"flatten {major} {reason}", flush=True)
-            del self.state["positions"][major]
+            remaining = float(pos.get("qty") or pos["notional"] / price)
+            chunks = 0
+            while remaining > 0 and chunks < 8:
+                if remaining * cross < max(10.0, 0.001 * equity):
+                    remaining = 0.0  # dust; not worth an order
+                    break
+                chunk = min(remaining, CLOSE_CLIP * equity / cross)
+                result = self.venue.place(self.next_seq(),
+                                          self.symbols[major], side,
+                                          chunk, cross, "close")
+                if not result["accepted"] or result["qty"] <= 0:
+                    print(f"flatten refused {major} {reason} "
+                          f"remaining_qty={remaining:.6f}; keeping "
+                          f"remainder for next tick", flush=True)
+                    break
+                remaining -= float(result["qty"])
+                chunks += 1
+                pos["qty"] = max(remaining, 0.0)
+                pos["notional"] = pos["qty"] * price
+                self._save()
+                print(f"flatten chunk {major} {reason} "
+                      f"closed_qty={result['qty']} "
+                      f"remaining_qty={remaining:.6f}", flush=True)
+            if remaining <= 0 or remaining * cross < max(
+                    10.0, 0.001 * equity):
+                print(f"flatten {major} {reason} chunks={chunks}",
+                      flush=True)
+                del self.state["positions"][major]
+            else:
+                pos["qty"] = remaining
+                pos["notional"] = remaining * price
         self._save()
 
     def tick(self) -> None:
@@ -384,7 +427,7 @@ class Bot:
         prices = {m: c[-1] for m, c in closes.items() if c}
 
         if now.isoformat() >= FLATTEN_BY:
-            self.flatten(prices, "window-end")
+            self.flatten(prices, "window-end", equity=equity)
             print(f"{now.isoformat()} flat at window end eq={equity:.2f}",
                   flush=True)
             return
@@ -403,7 +446,8 @@ class Bot:
             if ret <= -STOP or flip or (
                     pos["peak"] >= BANK_ARM
                     and ret <= pos["peak"] - BANK_GIVE):
-                self.flatten({major: price}, f"exit ret={ret:.4f}")
+                self.flatten({major: price}, f"exit ret={ret:.4f}",
+                             equity=equity)
             elif not pos.get("added") and ret >= ADD_AT:
                 qty = ADD_CLIP * equity / price
                 side = "buy" if pos["side"] > 0 else "sell"
@@ -422,7 +466,8 @@ class Bot:
             self.state["day_start_equity"], 1.0) - 1
         if not self.state["locked"] and (
                 day_pnl >= DAY_BANK or day_pnl <= -DAY_CUT):
-            self.flatten(prices, f"day-rail pnl={day_pnl:.4f}")
+            self.flatten(prices, f"day-rail pnl={day_pnl:.4f}",
+                         equity=equity)
             self.state["locked"] = True
             self._save()
 
